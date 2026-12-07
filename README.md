@@ -1,6 +1,7 @@
 # Adaptive Re-ranking for Visual Place Recognition
 
 Group project for the **Advanced Machine Learning** course (Politecnico di Torino, a.y. 2025-26), *Project 4 – Visual Place Recognition*.
+
 Authors: Leila Alizadeh, Arsham Mirehvandi, Miguel Lima, Tianshi Liu.
 
 Built on the course starter code: [FarInHeight/Visual-Place-Recognition-Project-25-26](https://github.com/FarInHeight/Visual-Place-Recognition-Project-25-26).
