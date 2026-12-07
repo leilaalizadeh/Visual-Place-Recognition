@@ -75,6 +75,9 @@ def main(args):
         for pred_path in pred_paths[:num_preds]:
             img1 = matcher.load_image(pred_path, resize=img_size)
             if img1 is None:
+                # Keep one entry per prediction so results[i] always refers to pred_paths[i];
+                # an unreadable candidate simply gets 0 inliers.
+                results.append({"num_inliers": 0})
                 continue
             result = matcher(deepcopy(img0), img1)
             result["all_desc0"] = result["all_desc1"] = None

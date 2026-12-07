@@ -1,315 +1,210 @@
-import os
-import re
-import argparse
-import numpy as np
-import torch
-import matplotlib.pyplot as plt
+"""Adaptive re-ranking with a logistic-regression trigger.
 
+Features per query:  x = [inliers(query, top-1),  d(q, top-2) - d(q, top-1)]
+Label:               y = 1 if the retrieval top-1 is wrong (not within 25 m), else 0.
+The model outputs p_wrong; a query is re-ranked when p_wrong > p0.
+
+Protocol (as in the project brief):
+  1. fit the model on the training set(s) (e.g. SVOX-sun train + SVOX-night train),
+  2. sweep the cutoff p0 on the validation set and keep the cheapest p0 whose R@1 is
+     within --tradeoff_eps of the best,
+  3. apply the fixed model and p0 to the test set.
+Because p_wrong is a probability of failure, the script also reports AUPRC (uncertainty).
+"""
+import argparse
+
+import numpy as np
+import matplotlib.pyplot as plt
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import average_precision_score,precision_recall_curve
+from sklearn.metrics import average_precision_score, precision_recall_curve
 
-import load_data as ld 
+import load_data as ld
+
+RECALL_VALUES = (1, 5, 10, 20)
 
 
 # ----------------------------
-# Feature building
+# Features
 # ----------------------------
-def build_features_and_data(z_path: str, matches_dir: str):
-    z = ld.load_z_data(z_path)
+def build_features(run: dict):
+    if run["distances"] is None:
+        raise KeyError("z_data has no 'distances': re-run main.py with --save_for_uncertainty")
+    margin = run["distances"][:, 1] - run["distances"][:, 0]  # large margin => confident retrieval
+    X = np.stack([run["inliers_top1"], margin], axis=1)
+    y = (~run["correct_top1"]).astype(int)  # 1 = top-1 wrong
+    return X, y
 
-    predictions = ld.to_numpy_2d(z["predictions"]).astype(int) 
-    positives = z["positives_per_query"]
-    distances = ld.to_numpy_2d(z["distances"]).astype(float)
 
-    Q = predictions.shape[0]
-    matches = ld.load_matches_dir(matches_dir, expected_num_queries=Q) # load inliers for each query 
-
-    # is retrieval top-1 wrong?
-    correct = ld.correct_at_1(predictions, positives) # if top-1 retrieval is correct
-    y = (~correct).astype(int)  # 1 = wrong, 0 = correct y[q] = 1 if top-1 retrieval is wrong → this is what logistic learns to predict.
-
-    # feature 1: inliers(top1) For each query: take inliers between query and top-1 retrieved candidate.
-    inliers_top1 = np.array([float(matches[q][0]["num_inliers"]) for q in range(Q)], dtype=float)
-
-    # feature 2: distance margin = d2 - d1 
-    # f top-1 is much better than top-2, then d2 - d1 is large ⇒ retrieval confident
-    # If top-1 and top-2 are close, margin small ⇒ ambiguous ⇒ more likely wrong
-    d1 = distances[:, 0]
-    d2 = distances[:, 1]
-    margin = (d2 - d1).astype(float)
- 
-    X = np.stack([inliers_top1, margin], axis=1) # column 0: inliers_top1, column 1: margin
-
-    # retrieval list
-    pred_retrieval = predictions
-
-    # always-rerank list (reorder by inliers)
-    pred_reranked = ld.reranked_preds_from_inliers(predictions, matches)
-
-    return X, y, positives, inliers_top1, pred_retrieval, pred_reranked
+def load_runs(z_paths, matches_dirs):
+    if len(z_paths) != len(matches_dirs):
+        raise ValueError("Each --*_z_path needs a matching --*_matches_dir")
+    return ld.concat_runs([ld.load_run(z, m) for z, m in zip(z_paths, matches_dirs)])
 
 
 # ----------------------------
 # Logistic adaptive policy
 # ----------------------------
-def adaptive_preds_from_prob(pred_retrieval: np.ndarray, pred_reranked: np.ndarray, p_wrong: np.ndarray, p0: float) -> np.ndarray:
-    """Use reranked list if p_wrong > p0 else keep retrieval list."""
-    out = pred_retrieval.copy()
-    use = (p_wrong > p0) 
-    out[use] = pred_reranked[use]
-    return out.astype(int)
+def adaptive_preds_from_prob(run: dict, p_wrong: np.ndarray, p0: float) -> np.ndarray:
+    """Use the re-ranked list if p_wrong > p0, else keep the retrieval list."""
+    return ld.apply_adaptive(run["pred_retrieval"], run["pred_reranked"], p_wrong > p0)
 
 
-def sweep_cutoffs(p_wrong: np.ndarray, positives: list, pred_retrieval: np.ndarray, pred_reranked: np.ndarray, cutoffs: np.ndarray):
-    r1_list, r5_list, r10_list, r20_list = [], [], [], []
-    frac_list = []
-
+def sweep_cutoffs(run: dict, p_wrong: np.ndarray, cutoffs: np.ndarray):
+    rec = {n: [] for n in RECALL_VALUES}
+    frac = []
     for p0 in cutoffs:
-        preds_adapt = adaptive_preds_from_prob(pred_retrieval, pred_reranked, p_wrong, p0)
-
-        r1_list.append(ld.recall_at_n(preds_adapt, positives, 1))
-        r5_list.append(ld.recall_at_n(preds_adapt, positives, 5))
-        r10_list.append(ld.recall_at_n(preds_adapt, positives, 10))
-        r20_list.append(ld.recall_at_n(preds_adapt, positives, 20))
-
-        frac_list.append(float(np.mean(p_wrong > p0)))
-
-    return (np.array(r1_list), np.array(r5_list), np.array(r10_list), np.array(r20_list), np.array(frac_list))
+        r = ld.recalls(adaptive_preds_from_prob(run, p_wrong, p0), run["positives"], RECALL_VALUES)
+        for n in RECALL_VALUES:
+            rec[n].append(r[n])
+        frac.append(float(np.mean(p_wrong > p0)))
+    return {n: np.array(v) for n, v in rec.items()}, np.array(frac)
 
 
-def choose_best_tradeoff(cutoffs: np.ndarray, r1: np.ndarray, frac: np.ndarray, eps: float = 0.001):
-    """
-    Choose the cheapest cutoff whose R@1 is within eps of the best R@1.
-    """
-    best_r1 = np.max(r1)
-    ok = r1 >= (best_r1 - eps)
-    if not np.any(ok):
-        idx = int(np.argmax(r1))
-        return cutoffs[idx], r1[idx], frac[idx]
-    # pick minimal rerank fraction
-    idx = int(np.argmin(frac[ok]))
-    return cutoffs[ok][idx], r1[ok][idx], frac[ok][idx]
-    # Among all “almost-best” R@1 solutions, choose the one that reranks the least.
+def choose_best_tradeoff(cutoffs, r1, frac, eps=0.001):
+    """Cheapest cutoff whose R@1 is within eps of the best R@1."""
+    ok = r1 >= np.max(r1) - eps - 1e-12
+    idx = np.flatnonzero(ok)[np.argmin(frac[ok])]
+    return float(cutoffs[idx])
 
 
 # ----------------------------
-# Plot
+# Plots
 # ----------------------------
-
-def save_fig(plots_dir, name):
-    if plots_dir is None:
-        plt.show()
-    else:
-        os.makedirs(plots_dir, exist_ok=True)
-        plt.savefig(os.path.join(plots_dir, name), dpi=200, bbox_inches="tight")
-        plt.close()
-
-
-def plot_curves(cutoffs, r1, r5, r10, r20, frac, title_prefix, plots_dir=None):
-   
+def plot_curves(cutoffs, rec, frac, title, plots_dir=None):
     plt.figure()
-    plt.plot(cutoffs, r1, label="R@1")
-    plt.plot(cutoffs, r5, label="R@5")
-    plt.plot(cutoffs, r10, label="R@10")
-    plt.plot(cutoffs, r20, label="R@20")
+    for n in RECALL_VALUES:
+        plt.plot(cutoffs, rec[n], label=f"R@{n}")
     plt.xlabel("probability cutoff p0 (rerank if p_wrong > p0)")
     plt.ylabel("Recall@K")
-    plt.title(f"{title_prefix} — Recall@K vs cutoff")
+    plt.title(f"{title} — Recall@K vs cutoff")
     plt.legend()
-    save_fig(plots_dir, f"{title_prefix}_recall_vs_cutoff.png")
+    ld.save_fig(plots_dir, f"{title}_recall_vs_cutoff.png")
 
     plt.figure()
     plt.plot(cutoffs, 100 * frac)
     plt.xlabel("probability cutoff p0")
     plt.ylabel("% queries reranked")
-    plt.title(f"{title_prefix} — Rerank fraction vs cutoff")
-    save_fig(plots_dir, f"{title_prefix}_rerank_frac_vs_cutoff.png")
+    plt.title(f"{title} — Rerank fraction vs cutoff")
+    ld.save_fig(plots_dir, f"{title}_rerank_frac_vs_cutoff.png")
 
-def plot_accuracy_cost(frac_reranked, r1, title, plots_dir=None):
-    plt.figure()
-    plt.plot(100 * frac_reranked, 100 * r1)
-    plt.xlabel("% queries reranked")
-    plt.ylabel("Adaptive R@1 (%)")
-    plt.title(title)
-    save_fig(plots_dir, f"{title}_accuracy_vs_cost.png")
 
-def plot_time_tradeoff(frac_reranked, t_rerank, t_retrieval, title, plots_dir=None):
-    T_always = t_retrieval + t_rerank
-    T_adapt = t_retrieval + frac_reranked * t_rerank
-    savings = 1.0 - (T_adapt / T_always)
-
-    plt.figure()
-    plt.plot(100 * frac_reranked, 100 * savings)
-    plt.xlabel("% queries reranked")
-    plt.ylabel("% time saved vs always-rerank")
-    plt.title(title)
-    save_fig(plots_dir, f"{title}_time_savings.png")
-
-def plot_pr_curve(y_true, scores, title_prefix, plots_dir=None):
-    """
-    y_true: 1 if wrong, 0 if correct
-    scores: p_wrong (higher => more uncertain)
-    """
-    ap = average_precision_score(y_true, scores)  
+def plot_pr_curve(y_true, scores, title, plots_dir=None):
     precision, recall, _ = precision_recall_curve(y_true, scores)
-
     plt.figure()
     plt.plot(recall, precision)
     plt.xlabel("Recall")
     plt.ylabel("Precision")
-    plt.title(f"{title_prefix} — PR curve (AUPRC={ap:.3f})")
+    plt.title(f"{title} — PR curve (AUPRC={average_precision_score(y_true, scores):.3f})")
+    ld.save_fig(plots_dir, f"{title}_pr_curve.png")
 
-    save_fig(plots_dir, f"{title_prefix}_pr_curve.png")
-    return ap
 
-def plot_uncertainty_hist(y_true, p_wrong, title_prefix, plots_dir=None, bins=30):
-    y_true = np.asarray(y_true).astype(int)
-    p_wrong = np.asarray(p_wrong).astype(float)
-
-    p_correct = p_wrong[y_true == 0]
-    p_wrong_vals = p_wrong[y_true == 1]
-
+def plot_uncertainty_hist(y_true, p_wrong, title, plots_dir=None, bins=30):
     plt.figure()
-    plt.hist(
-        p_correct,
-        bins=bins,
-        alpha=0.6,
-        color="blue",
-        edgecolor="black",
-        label=f"Correct (y=0), n={len(p_correct)}"
-    )
-    plt.hist(
-        p_wrong_vals,
-        bins=bins,
-        alpha=0.6,
-        color="red",
-        edgecolor="black",
-        label=f"Wrong (y=1), n={len(p_wrong_vals)}"
-    )
+    plt.hist(p_wrong[y_true == 0], bins=bins, alpha=0.6, color="blue", edgecolor="black",
+             label=f"Correct (y=0), n={int((y_true == 0).sum())}")
+    plt.hist(p_wrong[y_true == 1], bins=bins, alpha=0.6, color="red", edgecolor="black",
+             label=f"Wrong (y=1), n={int((y_true == 1).sum())}")
     plt.xlabel("uncertainty score p_wrong")
     plt.ylabel("count")
-    plt.title(f"{title_prefix} — p_wrong distribution (correct vs wrong)")
+    plt.title(f"{title} — p_wrong distribution (correct vs wrong)")
     plt.legend()
+    ld.save_fig(plots_dir, f"{title}_pwrong_hist.png")
 
-    save_fig(plots_dir, f"{title_prefix}_pwrong_hist.png")
 
+# ----------------------------
+# Reporting
+# ----------------------------
+def report(name, run, y, p_wrong, p0, args):
+    use = p_wrong > p0
+    frac = float(np.mean(use))
+    t_adapt = ld.adaptive_time_per_query(frac, args.t_rerank, args.num_preds, args.t_retrieval)
+    t_always = ld.always_rerank_time(args.t_rerank, args.t_retrieval)
+    pos = run["positives"]
+    print(f"\n[{name}]  ({len(y)} queries)")
+    print(f"AUPRC (p_wrong vs top-1 wrong) = {average_precision_score(y, p_wrong):.3f}   "
+          f"random baseline = {np.mean(y):.3f}")
+    print(f"Retrieval-only: {ld.format_recalls(ld.recalls(run['pred_retrieval'], pos, RECALL_VALUES))}")
+    print(f"Always-rerank:  {ld.format_recalls(ld.recalls(run['pred_reranked'], pos, RECALL_VALUES))}")
+    print(f"Adaptive:       {ld.format_recalls(ld.recalls(adaptive_preds_from_prob(run, p_wrong, p0), pos, RECALL_VALUES))}")
+    print(f"% reranked: {100 * frac:.1f}")
+    print(f"Time/query: {t_adapt:.3f}s (always-rerank: {t_always:.3f}s, saved {100 * (1 - t_adapt / t_always):.1f}%)")
 
 
 # ----------------------------
 # Main
 # ----------------------------
-def print_block(name, positives, pred_retrieval, pred_reranked, pred_adapt, frac, t_rerank, t_retrieval):
-    r1_r = ld.recall_at_n(pred_retrieval, positives, 1)
-    r5_r = ld.recall_at_n(pred_retrieval, positives, 5)
-    r10_r = ld.recall_at_n(pred_retrieval, positives, 10)
-    r20_r = ld.recall_at_n(pred_retrieval, positives, 20)
-
-    r1_a = ld.recall_at_n(pred_reranked, positives, 1)
-    r5_a = ld.recall_at_n(pred_reranked, positives, 5)
-    r10_a = ld.recall_at_n(pred_reranked, positives, 10)
-    r20_a = ld.recall_at_n(pred_reranked, positives, 20)
-
-    r1_ad = ld.recall_at_n(pred_adapt, positives, 1)
-    r5_ad = ld.recall_at_n(pred_adapt, positives, 5)
-    r10_ad = ld.recall_at_n(pred_adapt, positives, 10)
-    r20_ad = ld.recall_at_n(pred_adapt, positives, 20)
-
-    print(f"\n[{name}]")
-    print(f"Retrieval-only: R@1={100*r1_r:.2f}  R@5={100*r5_r:.2f}  R@10={100*r10_r:.2f}  R@20={100*r20_r:.2f}")
-    print(f"Always-rerank:  R@1={100*r1_a:.2f}  R@5={100*r5_a:.2f}  R@10={100*r10_a:.2f}  R@20={100*r20_a:.2f}")
-    print(f"Adaptive:       R@1={100*r1_ad:.2f}  R@5={100*r5_ad:.2f}  R@10={100*r10_ad:.2f}  R@20={100*r20_ad:.2f}")
-    print(f"% reranked: {100*frac:.1f}")
-    print(f"Est. time/query: {t_retrieval + frac*t_rerank:.3f}s (always-rerank: {t_retrieval + t_rerank:.3f}s)")
-
-
 def main(args):
-    # TRAIN
-    X_tr1, y_tr1, _, _, _, _ = build_features_and_data(args.train_z_path, args.train_matches_dir)
-    X_tr2, y_tr2, _, _, _, _ = build_features_and_data(args.train2_z_path, args.train2_matches_dir)
-    X_tr = np.concatenate([X_tr1, X_tr2], axis=0)
-    y_tr = np.concatenate([y_tr1, y_tr2], axis=0)
+    # TRAIN (train2 kept for backward compatibility with the notebook commands)
+    train_z = list(args.train_z_path) + ([args.train2_z_path] if args.train2_z_path else [])
+    train_m = list(args.train_matches_dir) + ([args.train2_matches_dir] if args.train2_matches_dir else [])
+    X_tr, y_tr = build_features(load_runs(train_z, train_m))
     model = Pipeline([
         ("scaler", StandardScaler()),
-        ("clf", LogisticRegression(max_iter=1000, class_weight="balanced")) # Balanced weights help because wrong queries may be minority or majority depending on dataset
+        # balanced weights: the share of wrong queries varies a lot across datasets and models
+        ("clf", LogisticRegression(max_iter=1000, class_weight="balanced")),
     ])
     model.fit(X_tr, y_tr)
+    coef = model.named_steps["clf"].coef_[0]
+    print(f"Trained on {len(y_tr)} queries ({100 * y_tr.mean():.1f}% wrong). "
+          f"Standardized coefs: inliers_top1={coef[0]:+.3f}, margin={coef[1]:+.3f}")
 
-
-    # VALIDATION
-    X_va, y_va, pos_va, inl_va, pred_va, rer_va = build_features_and_data(args.val_z_path, args.val_matches_dir)
-    p_wrong_va = model.predict_proba(X_va)[:, 1]
+    # VALIDATION: choose p0
+    val = ld.load_run(args.val_z_path, args.val_matches_dir)
+    X_va, y_va = build_features(val)
+    p_va = model.predict_proba(X_va)[:, 1]
     cutoffs = np.linspace(0.0, 1.0, args.num_cutoffs)
-    r1_va, r5_va, r10_va, r20_va, frac_va = sweep_cutoffs(p_wrong_va, pos_va, pred_va, rer_va, cutoffs)
-    # choose p0* based on R@1 tradeoff
-    p0_star, r1_star, frac_star = choose_best_tradeoff(cutoffs, r1_va, frac_va, eps=args.tradeoff_eps)
-    # adaptive predictions at chosen cutoff (VAL)
-    pred_adapt_va = adaptive_preds_from_prob(pred_va, rer_va, p_wrong_va, p0_star)
- 
+    rec_va, frac_va = sweep_cutoffs(val, p_va, cutoffs)
+    p0 = choose_best_tradeoff(cutoffs, rec_va[1], frac_va, eps=args.tradeoff_eps)
+
+    print(f"\nChosen cutoff p0* = {p0:.3f} (eps={args.tradeoff_eps}, based on R@1 on VAL)")
+    report(f"{args.name} VAL", val, y_va, p_va, p0, args)
+
+    # TEST: fixed model and p0
+    test = ld.load_run(args.test_z_path, args.test_matches_dir)
+    X_te, y_te = build_features(test)
+    p_te = model.predict_proba(X_te)[:, 1]
+    report(f"{args.name} TEST", test, y_te, p_te, p0, args)
+
     if args.plot:
-        plot_curves(cutoffs, r1_va, r5_va, r10_va, r20_va, frac_va,title_prefix=f"{args.name} (VAL)", plots_dir=args.plots_dir)
-        plot_accuracy_cost(frac_va, r1_va, title=f"{args.name} (VAL) — Accuracy–cost trade-off", plots_dir=args.plots_dir)
-        plot_time_tradeoff(frac_va, args.t_rerank, args.t_retrieval, title=f"{args.name} (VAL) time savings", plots_dir=args.plots_dir)
-        plot_uncertainty_hist(y_va, p_wrong_va, f"{args.name}_VAL", plots_dir=args.plots_dir)
-
-
-
-    print("\n=== VALIDATION (fixed p0* chosen on VAL) ===")
-    auprc_va = plot_pr_curve(y_va, p_wrong_va, f"{args.name}_VAL", plots_dir=args.plots_dir)
-    print(f"[{args.name}] VAL AUPRC - Uncertainty = {auprc_va:.3f}")
-    print("Random baseline (positive rate) =", np.mean(y_va))
-
-    print(f"Chosen cutoff p0*: {p0_star:.3f}  (eps={args.tradeoff_eps}, based on R@1)")
-    print_block(f"{args.name} VAL", pos_va, pred_va, rer_va, pred_adapt_va, frac_star, args.t_rerank, args.t_retrieval)
-
-    # TEST
-    X_te, y_te, pos_te, inl_te, pred_te, rer_te = build_features_and_data(args.test_z_path, args.test_matches_dir)
-    p_wrong_te = model.predict_proba(X_te)[:, 1]
-    pred_adapt_te = adaptive_preds_from_prob(pred_te, rer_te, p_wrong_te, p0_star)
-    frac_te = float(np.mean(p_wrong_te > p0_star))
-    
-    print("\n=== TEST (using p0* from VAL) ===")
-
-    auprc_te = plot_pr_curve(y_te, p_wrong_te, f"{args.name}_TEST", plots_dir=args.plots_dir)
-    print(f"[{args.name}] TEST AUPRC - Uncertainty = {auprc_te:.3f}")
-    print("Random baseline (positive rate) =", np.mean(y_te))
-    plot_uncertainty_hist(y_te, p_wrong_te, f"{args.name}_TEST", plots_dir=args.plots_dir)
-
-    print_block(f"{args.name} TEST", pos_te, pred_te, rer_te, pred_adapt_te, frac_te, args.t_rerank, args.t_retrieval)
-
+        val_name, test_name = f"{args.name}_VAL", f"{args.name}_TEST"
+        plot_curves(cutoffs, rec_va, frac_va, val_name, plots_dir=args.plots_dir)
+        ld.plot_accuracy_cost(frac_va, rec_va[1], f"{val_name} — Accuracy–cost trade-off",
+                              plots_dir=args.plots_dir, prefix=val_name)
+        ld.plot_time_tradeoff(frac_va, args.t_rerank, args.t_retrieval, args.num_preds,
+                              f"{val_name} — Time savings", plots_dir=args.plots_dir, prefix=val_name)
+        for nm, y, p in [(val_name, y_va, p_va), (test_name, y_te, p_te)]:
+            plot_pr_curve(y, p, nm, plots_dir=args.plots_dir)
+            plot_uncertainty_hist(y, p, nm, plots_dir=args.plots_dir)
 
 
 def build_arg_parser():
-    p = argparse.ArgumentParser("Logistic adaptive reranking (inliers_top1 + distance margin) with Recall@K reporting")
-
+    p = argparse.ArgumentParser("Logistic adaptive reranking (inliers_top1 + distance margin)")
     p.add_argument("--name", type=str, default="Run", help="Label for printing/plots")
 
-    p.add_argument("--train_z_path", type=str, required=True)
-    p.add_argument("--train_matches_dir", type=str, required=True)
-
-    p.add_argument("--train2_z_path", type=str, required=True)
-    p.add_argument("--train2_matches_dir", type=str, required=True)
+    p.add_argument("--train_z_path", type=str, nargs="+", required=True, help="One or more training z_data.torch")
+    p.add_argument("--train_matches_dir", type=str, nargs="+", required=True, help="Matching folders, same order")
+    p.add_argument("--train2_z_path", type=str, default=None, help="(Optional) extra training set")
+    p.add_argument("--train2_matches_dir", type=str, default=None)
 
     p.add_argument("--val_z_path", type=str, required=True)
     p.add_argument("--val_matches_dir", type=str, required=True)
-
     p.add_argument("--test_z_path", type=str, required=True)
     p.add_argument("--test_matches_dir", type=str, required=True)
 
-    p.add_argument("--t_rerank", type=float, required=True, help="Matching/re-ranking cost per query (seconds)")
-    p.add_argument("--t_retrieval", type=float, default=0.0, help="Retrieval-only cost per query (seconds)")
+    p.add_argument("--t_rerank", type=float, required=True,
+                   help="Measured matching time per query over all --num_preds candidates (seconds)")
+    p.add_argument("--t_retrieval", type=float, default=0.0, help="Retrieval-only time per query (seconds)")
+    p.add_argument("--num_preds", type=int, default=20, help="Number of candidates re-ranked (K)")
 
     p.add_argument("--num_cutoffs", type=int, default=101)
     p.add_argument("--tradeoff_eps", type=float, default=0.001)
 
     p.add_argument("--plot", action="store_true")
     p.add_argument("--plots_dir", type=str, default=None)
-
-  
     return p
 
 
 if __name__ == "__main__":
-    args = build_arg_parser().parse_args()
-    main(args)
+    main(build_arg_parser().parse_args())
